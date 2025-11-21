@@ -19,20 +19,59 @@ mp_drawing = mp.solutions.drawing_utils
 mp_drawing_styles = mp.solutions.drawing_styles
 mp_pose = mp.solutions.pose
 
+def _backend_display_name(backend: int | None) -> str:
+    if backend is None:
+        return "default"
+    if hasattr(cv2, "CAP_AVFOUNDATION") and backend == cv2.CAP_AVFOUNDATION:
+        return "AVFoundation"
+    if hasattr(cv2, "CAP_DSHOW") and backend == cv2.CAP_DSHOW:
+        return "DirectShow"
+    if hasattr(cv2, "CAP_V4L2") and backend == cv2.CAP_V4L2:
+        return "V4L2"
+    return str(backend)
+
+def _open_camera_device(camera_index: int, width: int | None = None, height: int | None = None, warmup_reads: int = 20, retry_delay: float = 0.05):
+    candidates = []
+    if camera_index is not None:
+        candidates.append(camera_index)
+    for idx in range(5):
+        if idx not in candidates:
+            candidates.append(idx)
+    backend_candidates: list[int | None] = [None]
+    for attr in ("CAP_AVFOUNDATION", "CAP_DSHOW", "CAP_V4L2"):
+        backend_value = getattr(cv2, attr, None)
+        if backend_value is not None and backend_value not in backend_candidates:
+            backend_candidates.append(backend_value)
+    for idx in candidates:
+        for backend in backend_candidates:
+            cap = cv2.VideoCapture(idx) if backend is None else cv2.VideoCapture(idx, backend)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            if width and height:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            ready = False
+            for _ in range(warmup_reads):
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    ready = True
+                    break
+                time.sleep(retry_delay)
+            if ready:
+                return cap, idx, backend
+            cap.release()
+    return None, None, None
+
 def _make_writer(path: Path, width: int, height: int, fps: float):
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     return cv2.VideoWriter(str(path), fourcc, fps if fps > 0 else 30.0, (width, height))
 
 def record_camera(duration_sec: int = 20, output: Path = Path("raw20.mp4"), camera_index: int = 0, width: int | None = None, height: int | None = None):
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        cap.open(1)
-    if not cap.isOpened():
-        print("ERROR: No se pudo abrir la camara.")
+    cap, used_index, backend = _open_camera_device(camera_index, width, height)
+    if cap is None:
+        print("ERROR: No se pudo abrir la camara. Verifica permisos en macOS (Privacidad > Camara) y que ninguna otra aplicacion la este utilizando.")
         return 1
-    if width and height:
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0 or fps > 120:
         fps = 30.0
@@ -40,14 +79,21 @@ def record_camera(duration_sec: int = 20, output: Path = Path("raw20.mp4"), came
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     output = Path(output)
     writer = _make_writer(output, w, h, fps)
-    print(f"Grabando {duration_sec}s a {fps:.1f} FPS aprox. -> {output}")
+    print(f"Grabando {duration_sec}s a {fps:.1f} FPS aprox. -> {output} (camara {used_index}, backend {_backend_display_name(backend)})")
     start = time.monotonic()
     try:
+        empty_reads = 0
+        max_empty_reads = 50
         while True:
             ret, frame = cap.read()
             if not ret:
-                print("Fin o error de captura.")
-                break
+                empty_reads += 1
+                if empty_reads >= max_empty_reads:
+                    print("Fin o error de captura: la camara no entrega frames. Revisa permisos o intenta con otro indice (--camera-index).")
+                    break
+                time.sleep(0.05)
+                continue
+            empty_reads = 0
             writer.write(frame)
             cv2.imshow("Grabando (q/Esc para salir)", frame)
             key = cv2.waitKey(1) & 0xFF
@@ -136,11 +182,9 @@ def process_video(input_path: Path, output_path: Path = Path("processed.mp4"), s
     return 0
 
 def webcam_stream(camera_index: int = 0, mirror: bool = True, save_output: bool = False, output_path: Path = Path("webcam_pose.mp4")):
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        cap.open(1)
-    if not cap.isOpened():
-        print("ERROR: No se pudo abrir la camara.")
+    cap, used_index, backend = _open_camera_device(camera_index, None, None)
+    if cap is None:
+        print("ERROR: No se pudo abrir la camara. Verifica permisos del sistema o prueba con --camera-index.")
         return 1
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0 or fps > 120:
@@ -152,13 +196,21 @@ def webcam_stream(camera_index: int = 0, mirror: bool = True, save_output: bool 
         with mp_pose.Pose(static_image_mode=False, model_complexity=1, enable_segmentation=False, min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
             prev_time = time.time()
             print("Transmision en tiempo real iniciada. Presiona 'q' para salir.")
+            print(f"Camara en uso: indice {used_index} (backend {_backend_display_name(backend)}), resolucion {w}x{h} @ {fps:.1f} FPS aprox.")
             if save_output:
                 print(f"Guardando transmision en {output_path}")
+            empty_reads = 0
+            max_empty_reads = 50
             while True:
                 ret, frame = cap.read()
                 if not ret:
-                    print("Fin de la transmision o error de captura.")
-                    break
+                    empty_reads += 1
+                    if empty_reads >= max_empty_reads:
+                        print("Fin de la transmision o error de captura: la camara no esta entregando frames. Verifica permisos y que ninguna otra app la utilice.")
+                        break
+                    time.sleep(0.05)
+                    continue
+                empty_reads = 0
                 if mirror:
                     frame = cv2.flip(frame, 1)
                 image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

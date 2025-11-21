@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.pkl
+models/
+data/raw_sessions/
+data/features/
+data/reports/
+.DS_Store
